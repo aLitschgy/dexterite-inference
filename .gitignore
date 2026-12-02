@@ -1,0 +1,14 @@
+# Imported data and generated artefacts (rebuilt by the CLI)
+/data/
+/models/
+/reports/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+dist/
+build/
