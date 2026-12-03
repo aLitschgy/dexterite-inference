@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Command-line interface: ``dexterite import ...``, later ``dexterite eval ...``."""
+"""Command-line interface: ``dexterite import|model|eval|export ...``."""
 
 from __future__ import annotations
 
@@ -20,6 +20,8 @@ model_app = typer.Typer(no_args_is_help=True, help="BioCLIP 2 export and text em
 app.add_typer(model_app, name="model")
 eval_app = typer.Typer(no_args_is_help=True, help="Evaluation on iNaturalist open data.")
 app.add_typer(eval_app, name="eval")
+export_app = typer.Typer(no_args_is_help=True, help="Artefacts for dexterite-server.")
+app.add_typer(export_app, name="export")
 
 
 @app.callback()
@@ -113,6 +115,26 @@ def import_reference(
     from dexterite_inference.importer import reference
 
     _print_counts(reference.run(data_dir(), min_photos=min_photos))
+
+
+@export_app.command("bundle")
+def export_bundle(
+    version: Annotated[
+        str | None, typer.Option(help="Bundle version (default: today, YYYY-MM-DD).")
+    ] = None,
+    min_photos: Annotated[
+        int,
+        typer.Option(
+            help="Minimum photographed observations for a species to be kept (0: all species)."
+        ),
+    ] = 1,
+) -> None:
+    """Reference bundle for the server database: taxa, names and credited datasets."""
+    from dexterite_inference import bundle
+
+    out = bundle.run(data_dir(), version=version, min_photos=min_photos)
+    typer.echo(str(out))
+    _print_counts(out)
 
 
 @model_app.command("export")

@@ -59,6 +59,17 @@ Outputs in `data/wikidata/`: `taxon_qid.parquet` (one item per GBIF key) and `na
 Display rule, applied by the consumers of `taxon_name`: the name in the UI language, otherwise
 the scientific name (never a name borrowed from another language).
 
+## Reference bundle for dexterite-server
+
+```sh
+# Taxa, names and credited datasets for the server database (needs import steps 1 to 4)
+uv run dexterite export bundle                  # data/bundle/<today>/
+uv run dexterite export bundle --min-photos 0   # every species, not only photographed ones
+```
+
+Format: [docs/reference-bundle.md](docs/reference-bundle.md). The server loads it with its
+`import-reference` command.
+
 ## Model, service and evaluation
 
 ```sh
