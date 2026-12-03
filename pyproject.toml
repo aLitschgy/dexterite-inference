@@ -7,9 +7,15 @@ license = "AGPL-3.0-only"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [
+    "fastapi>=0.115",
     "httpx>=0.28",
+    "numpy>=2.1",
+    "onnxruntime>=1.20",
+    "pillow>=11.0",
     "polars>=1.20",
+    "python-multipart>=0.0.20",
     "typer>=0.15",
+    "uvicorn>=0.34",
 ]
 
 [project.scripts]
@@ -20,6 +26,37 @@ dev = [
     "pytest>=8.3",
     "ruff>=0.9",
 ]
+# Import and evaluation time only (ONNX export, text embeddings, evaluation set). Never installed
+# in the runtime image. PyTorch comes from one of the two groups below.
+export = [
+    "onnx>=1.17",
+    "open-clip-torch>=2.29",
+    "shapely>=2.0",
+]
+# PyTorch with CUDA (the PyPI build, also works without a GPU). Default.
+gpu = [
+    "torch>=2.5",
+    "torchvision>=0.20",
+]
+# Smaller CPU-only PyTorch, for machines without an NVIDIA GPU:
+# uv sync --no-group gpu --group cpu
+cpu = [
+    "torch>=2.5",
+    "torchvision>=0.20",
+]
+
+[tool.uv]
+default-groups = ["dev", "export", "gpu"]
+conflicts = [[{ group = "cpu" }, { group = "gpu" }]]
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", group = "cpu" }]
+torchvision = [{ index = "pytorch-cpu", group = "cpu" }]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
 
 [build-system]
 requires = ["hatchling>=1.27"]
