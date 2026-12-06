@@ -34,7 +34,12 @@ import httpx
 import polars as pl
 
 from dexterite_inference.importer.licenses import ATTRIBUTION_PREFIX, commons_license
-from dexterite_inference.importer.wikidata import USER_AGENT, WdqsClient
+from dexterite_inference.importer.wikidata import (
+    MIN_BATCH_SIZE,
+    USER_AGENT,
+    IncompleteResponseError,
+    WdqsClient,
+)
 from dexterite_inference.manifest import write_manifest
 
 log = logging.getLogger(__name__)
@@ -73,9 +78,16 @@ def build_p18_query(qids: Sequence[str]) -> str:
 
 
 def parse_p18(body: bytes) -> list[dict[str, str]]:
-    """Rows ``qid, file`` from a WDQS JSON answer; the file name has spaces, no ``File:``."""
+    """Rows ``qid, file`` from a WDQS JSON answer; the file name has spaces, no ``File:``.
+
+    Raises :class:`IncompleteResponseError` when WDQS truncated the answer.
+    """
+    try:
+        bindings = json.loads(body)["results"]["bindings"]
+    except (json.JSONDecodeError, KeyError, TypeError) as exc:
+        raise IncompleteResponseError(str(exc)) from exc
     rows = []
-    for b in json.loads(body)["results"]["bindings"]:
+    for b in bindings:
         image = b["img"]["value"]
         if FILE_PATH_PREFIX not in image:
             continue
@@ -86,6 +98,18 @@ def parse_p18(body: bytes) -> list[dict[str, str]]:
             }
         )
     return rows
+
+
+def query_p18(client: WdqsClient, qids: Sequence[str]) -> list[dict[str, str]]:
+    """P18 of ``qids``, splitting the batch in halves while WDQS truncates its answer."""
+    try:
+        return parse_p18(client.query(build_p18_query(qids)))
+    except IncompleteResponseError:
+        if len(qids) <= MIN_BATCH_SIZE:
+            raise
+        half = len(qids) // 2
+        log.warning("Incomplete WDQS response for %d items, splitting the batch", len(qids))
+        return query_p18(client, qids[:half]) + query_p18(client, qids[half:])
 
 
 def fetch_p18(
@@ -99,7 +123,7 @@ def fetch_p18(
         path = cache_dir / f"p18-{batch_size}-{index:05d}.parquet"
         if not path.exists():
             frame = pl.DataFrame(
-                parse_p18(client.query(build_p18_query(batch))),
+                query_p18(client, batch),
                 schema={"qid": pl.String, "file": pl.String},
             )
             _write_atomic(frame, path)

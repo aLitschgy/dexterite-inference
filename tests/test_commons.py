@@ -179,6 +179,21 @@ def test_parse_p18_decodes_file_names() -> None:
     assert commons.parse_p18(body) == [{"qid": "Q1", "file": "Picépeiche (mâle).jpg"}]
 
 
+def test_truncated_p18_answer_splits_the_batch() -> None:
+    answers = iter([b'{"results": {"bindings": [{"i": {"val', None, None])
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = next(answers)
+        return httpx.Response(200, content=body) if body else _wdqs_handler(request)
+
+    client = WdqsClient(
+        http=httpx.Client(transport=httpx.MockTransport(handler)), sleep=lambda _s: None
+    )
+    qids = [f"Q{n}" for n in range(1000)] + ["Q25334"]
+    rows = commons.query_p18(client, qids)
+    assert rows == [{"qid": "Q25334", "file": "Dendrocopos major (male).jpg"}]
+
+
 def test_imageinfo_follows_continue_normalization_and_redirects() -> None:
     api = CommonsApi(maxlag_first=True)
     _, client = _clients(api)
