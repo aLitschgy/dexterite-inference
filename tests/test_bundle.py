@@ -157,6 +157,64 @@ def test_datasets_credit_every_name_source() -> None:
     assert rows[bundle.BACKBONE_SOURCE]["license"] == "CC-BY-4.0"
 
 
+def _media(source: str) -> pl.DataFrame:
+    if source == "commons":
+        rows = [(60, "https://upload.wikimedia.org/a.jpg", "Martin", "CC-BY-SA-3.0")]
+    else:
+        rows = [
+            (60, "https://inat/1/medium.jpg", "Ana", "CC-BY-4.0"),
+            (60, "https://inat/2/medium.jpg", "Bo", "CC0-1.0"),
+            (60, "https://inat/3/medium.jpg", "Cy", "CC-BY-SA-4.0"),
+            (61, "https://inat/4/medium.jpg", "Di", "CC-BY-4.0"),
+            # Not a bundle species (hybrid).
+            (63, "https://inat/5/medium.jpg", "Ed", "CC-BY-4.0"),
+        ]
+    return pl.DataFrame(
+        [
+            {
+                "gbif_key": key,
+                "url": url,
+                "source_url": url + ".html",
+                "author": author,
+                "license": license,
+                "width": 500,
+                "height": 375,
+            }
+            for key, url, author, license in rows
+        ],
+        schema_overrides={"width": pl.Int32, "height": pl.Int32},
+    )
+
+
+def test_media_put_commons_first_and_cap_per_species() -> None:
+    taxa = bundle.select_taxa(_taxon(), _counts(), _qids(), min_photos=1)
+    media = bundle.select_media(_media("commons"), _media("inat"), taxa, per_species=3)
+    assert media.columns == list(bundle.MEDIA_COLUMNS)
+    rows = media.select("gbif_key", "position", "source", "author").rows()
+    assert rows == [
+        (60, 0, "wikimedia-commons", "Martin"),
+        (60, 1, "inaturalist", "Ana"),
+        (60, 2, "inaturalist", "Bo"),
+        (61, 0, "inaturalist", "Di"),
+    ]
+
+
+def test_identifiable_marks_the_reference_species() -> None:
+    taxa = bundle.select_taxa(_taxon(), _counts(), _qids(), 1, pl.Series([60]))
+    assert taxa.filter(pl.col("identifiable"))["gbif_key"].to_list() == [60]
+    assert taxa["identifiable"].null_count() == 0
+
+
+def test_datasets_credit_media_sources() -> None:
+    taxa = bundle.select_taxa(_taxon(), _counts(), _qids(), min_photos=1)
+    empty = _media("commons").clear()
+    media = bundle.select_media(empty, _media("inat"), taxa)
+    datasets = bundle.select_datasets(bundle.select_names(_names(), taxa), _datasets(), media)
+    roles = dict(datasets.select("source", "role").rows())
+    assert roles["inaturalist"] == "media"
+    assert "wikimedia-commons" not in roles
+
+
 def _write_inputs(data: Path) -> None:
     for step, frame, file in (
         ("gbif", _taxon(), "taxon.parquet"),
@@ -164,6 +222,9 @@ def _write_inputs(data: Path) -> None:
         ("occurrences", _counts(), "species_count.parquet"),
         ("wikidata", _qids(), "taxon_qid.parquet"),
         ("names", _names(), "taxon_name.parquet"),
+        ("reference", pl.DataFrame({"gbif_key": [60]}), "species.parquet"),
+        ("commons", _media("commons"), "media.parquet"),
+        ("inat-photos", _media("inat"), "media.parquet"),
     ):
         (data / step).mkdir(parents=True, exist_ok=True)
         frame.write_parquet(data / step / file)
@@ -178,8 +239,16 @@ def test_run_writes_a_reproducible_bundle(tmp_path: Path) -> None:
     assert out == tmp_path / "bundle" / "2026-12-03"
     manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["format"] == "dexterite-reference"
-    assert manifest["format_version"] == 1
+    assert manifest["format_version"] == 2
     assert manifest["files"]["taxon.csv.gz"]["rows"] == 9
+    assert manifest["files"]["taxon_media.csv.gz"]["rows"] == 5
+    assert manifest["counts"]["identifiable_species"] == 1
+    assert manifest["counts"]["species_by_media_count"] == {
+        "identifiable/4": 1,
+        "other/0": 1,
+        "other/1": 1,
+    }
+    assert set(manifest["sources"]) >= {"commons", "inat-photos", "reference"}
     assert manifest["sources"]["gbif"] == {"name": "gbif"}
 
     with gzip.open(out / "taxon.csv.gz", "rt", encoding="utf-8", newline="") as f:
@@ -187,7 +256,18 @@ def test_run_writes_a_reproducible_bundle(tmp_path: Path) -> None:
     assert list(rows[0]) == list(bundle.TAXON_COLUMNS)
     species = next(row for row in rows if row["gbif_key"] == "60")
     assert species["authorship"] == "(Linnaeus, 1758)"
+    assert species["identifiable"] == "true"
     assert rows[0]["parent_key"] == ""
+    assert rows[0]["identifiable"] == "false"
+
+    with gzip.open(out / "taxon_media.csv.gz", "rt", encoding="utf-8", newline="") as f:
+        media = list(csv.DictReader(f))
+    assert list(media[0]) == list(bundle.MEDIA_COLUMNS)
+    assert (media[0]["source"], media[0]["position"], media[0]["license"]) == (
+        "wikimedia-commons",
+        "0",
+        "CC-BY-SA-3.0",
+    )
 
     with gzip.open(out / "taxon_name.csv.gz", "rt", encoding="utf-8", newline="") as f:
         names = list(csv.DictReader(f))

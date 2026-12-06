@@ -39,7 +39,16 @@ uv run dexterite import names
 
 # 4. Photographed human observations per species, from GBIF facet counts (~10 min)
 uv run dexterite import occurrences
+
+# 5. Reference photos: one Wikimedia Commons photo per species (Wikidata P18, Commons API),
+#    then iNaturalist open data photos (needs the snapshot in data/raw/inaturalist-<snapshot>/)
+uv run dexterite import commons
+uv run dexterite import inat-photos --snapshot 20261127
 ```
+
+Reference photos are kept only under CC0, public domain, or a CC BY or CC BY-SA license (any
+version), with their author, license and source page. Outputs: `data/commons/media.parquet` and
+`data/inat-photos/media.parquet`.
 
 Outputs in `data/gbif/`:
 
@@ -62,7 +71,8 @@ the scientific name (never a name borrowed from another language).
 ## Reference bundle for dexterite-server
 
 ```sh
-# Taxa, names and credited datasets for the server database (needs import steps 1 to 4)
+# Taxa, names, reference photos and credited datasets for the server database (needs import
+# steps 1 to 5 and import reference)
 uv run dexterite export bundle                  # data/bundle/<today>/
 uv run dexterite export bundle --min-photos 0   # every species, not only photographed ones
 ```
@@ -73,10 +83,10 @@ Format: [docs/reference-bundle.md](docs/reference-bundle.md). The server loads i
 ## Model, service and evaluation
 
 ```sh
-# 5. Download BioCLIP 2 (pinned, SHA-256 checked) and export its image encoder to ONNX
+# 6. Download BioCLIP 2 (pinned, SHA-256 checked) and export its image encoder to ONNX
 uv run dexterite model export
 uv run dexterite model quantize          # optional int8 variant
-# 6. Text embeddings of the reference species (GPU: ~4 min, CPU: ~45 min)
+# 7. Text embeddings of the reference species (GPU: ~4 min, CPU: ~45 min)
 uv run dexterite model embed
 
 # Inference service: POST /v1/identify (multipart field "image", optional ?lang=fr)

@@ -117,6 +117,47 @@ def import_reference(
     _print_counts(reference.run(data_dir(), min_photos=min_photos))
 
 
+@import_app.command("commons")
+def import_commons(
+    min_photos: Annotated[
+        int, typer.Option(help="Species threshold, as for export bundle (0: all species).")
+    ] = 1,
+    snapshot: Annotated[
+        str | None,
+        typer.Option(help="Cache name to resume an interrupted import (default: today)."),
+    ] = None,
+) -> None:
+    """One Wikimedia Commons photo per species (Wikidata P18), with author and license."""
+    from dexterite_inference.importer import commons
+
+    _print_counts(commons.run(data_dir(), min_photos=min_photos, snapshot=snapshot))
+
+
+@import_app.command("inat-photos")
+def import_inat_photos(
+    snapshot: Annotated[str, typer.Option(help="iNaturalist open data snapshot (YYYYMMDD).")],
+    min_photos: Annotated[
+        int, typer.Option(help="Species threshold, as for export bundle (0: all species).")
+    ] = 1,
+    per_species: Annotated[int, typer.Option(help="Photos kept per species.")] = 5,
+    min_side: Annotated[int, typer.Option(help="Minimum longest side of the original.")] = 500,
+    seed: Annotated[int, typer.Option(help="Selection seed.")] = 0,
+) -> None:
+    """Reference photos from iNaturalist open data: CC0, CC BY, CC BY-SA, one per observer."""
+    from dexterite_inference.importer import inat_photos
+
+    _print_counts(
+        inat_photos.run(
+            data_dir(),
+            snapshot,
+            min_photos=min_photos,
+            per_species=per_species,
+            min_side=min_side,
+            seed=seed,
+        )
+    )
+
+
 @export_app.command("bundle")
 def export_bundle(
     version: Annotated[
@@ -128,11 +169,14 @@ def export_bundle(
             help="Minimum photographed observations for a species to be kept (0: all species)."
         ),
     ] = 1,
+    media_per_species: Annotated[int, typer.Option(help="Reference photos per species.")] = 5,
 ) -> None:
-    """Reference bundle for the server database: taxa, names and credited datasets."""
+    """Reference bundle for the server database: taxa, names, photos and credited datasets."""
     from dexterite_inference import bundle
 
-    out = bundle.run(data_dir(), version=version, min_photos=min_photos)
+    out = bundle.run(
+        data_dir(), version=version, min_photos=min_photos, media_per_species=media_per_species
+    )
     typer.echo(str(out))
     _print_counts(out)
 

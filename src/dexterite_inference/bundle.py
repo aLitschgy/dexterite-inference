@@ -8,7 +8,13 @@ this step only writes files.
 Taxa: animal species with at least ``min_photos`` photographed human observations on GBIF
 (0 keeps every species of the backbone), hybrids excluded, plus all their ancestors up to the
 kingdom. It is wider than the identification reference set: a user can check by hand a species
-the model is not asked to recognize.
+the model is not asked to recognize. ``identifiable`` marks the species of the reference set
+(``reference/species.parquet``), the only ones the inference service can propose.
+
+Media (format 2): up to ``media_per_species`` reference photos per species, the Wikimedia
+Commons photo first (see :mod:`dexterite_inference.importer.commons`), then iNaturalist open
+data photos (:mod:`dexterite_inference.importer.inat_photos`). Only URLs and attribution are
+exported, never the images.
 
 Output: ``<data>/bundle/<version>/``.
 """
@@ -32,8 +38,9 @@ from dexterite_inference.manifest import sha256_file
 log = logging.getLogger(__name__)
 
 FORMAT = "dexterite-reference"
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2
 DEFAULT_MIN_PHOTOS = 1
+DEFAULT_MEDIA_PER_SPECIES = 5
 
 TAXON_COLUMNS = (
     "gbif_key",
@@ -44,13 +51,46 @@ TAXON_COLUMNS = (
     "wikidata_qid",
     "display_group",
     "photo_observations",
+    "identifiable",
 )
 NAME_COLUMNS = ("gbif_key", "lang", "name", "is_preferred", "source", "author", "license")
 DATASET_COLUMNS = ("source", "title", "role", "license", "doi", "url")
+MEDIA_COLUMNS = (
+    "gbif_key",
+    "position",
+    "source",
+    "url",
+    "source_url",
+    "author",
+    "license",
+    "width",
+    "height",
+)
 
 WIKIDATA_SOURCE = "wikidata"
 BACKBONE_SOURCE = "GBIF Backbone Taxonomy"
 OCCURRENCES_SOURCE = "GBIF.org occurrence counts"
+COMMONS_SOURCE = "wikimedia-commons"
+INATURALIST_SOURCE = "inaturalist"
+MEDIA_DATASETS = (
+    {
+        "source": COMMONS_SOURCE,
+        "title": "Wikimedia Commons",
+        "role": "media",
+        # Per file: see taxon_media.license.
+        "license": None,
+        "doi": None,
+        "url": "https://commons.wikimedia.org",
+    },
+    {
+        "source": INATURALIST_SOURCE,
+        "title": "iNaturalist Licensed Observation Images (open data)",
+        "role": "media",
+        "license": None,
+        "doi": None,
+        "url": "https://registry.opendata.aws/inaturalist-open-data/",
+    },
+)
 # Display groups are only meaningful below the phylum (a phylum such as Chordata spans several).
 GROUPED_RANKS = RANKS[2:]
 
@@ -65,24 +105,34 @@ def _blank_to_null(frame: pl.DataFrame) -> pl.DataFrame:
     )
 
 
-def select_taxa(
-    taxon: pl.DataFrame,
-    counts: pl.DataFrame,
-    qids: pl.DataFrame,
-    min_photos: int = DEFAULT_MIN_PHOTOS,
+def select_species(
+    taxon: pl.DataFrame, counts: pl.DataFrame, min_photos: int = DEFAULT_MIN_PHOTOS
 ) -> pl.DataFrame:
-    """Return the bundle taxa (``TAXON_COLUMNS``), parents before children.
-
-    ``photo_observations`` of a higher taxon is the sum over its species in the bundle.
-    """
-    species = (
+    """Species of the bundle: ``gbif_key, parent_key, photo_observations``, hybrids excluded."""
+    return (
         taxon.filter(
             (pl.col("rank") == "species") & ~pl.col("scientific_name").str.contains(HYBRID)
         )
         .join(counts, on="gbif_key", how="left")
         .with_columns(pl.col("photo_observations").fill_null(0))
         .filter(pl.col("photo_observations") >= min_photos)
+        .select("gbif_key", "parent_key", "photo_observations")
     )
+
+
+def select_taxa(
+    taxon: pl.DataFrame,
+    counts: pl.DataFrame,
+    qids: pl.DataFrame,
+    min_photos: int = DEFAULT_MIN_PHOTOS,
+    identifiable: pl.Series | None = None,
+) -> pl.DataFrame:
+    """Return the bundle taxa (``TAXON_COLUMNS``), parents before children.
+
+    ``photo_observations`` of a higher taxon is the sum over its species in the bundle.
+    ``identifiable`` holds the keys of the identification reference set.
+    """
+    species = select_species(taxon, counts, min_photos)
 
     kept = species.select("gbif_key", "parent_key", "photo_observations")
     level = kept
@@ -114,6 +164,11 @@ def select_taxa(
             .otherwise(None)
             .alias("display_group"),
             pl.col("rank").replace_strict(rank_order, return_dtype=pl.Int8).alias("_level"),
+            (
+                pl.col("gbif_key").is_in(identifiable.implode())
+                if identifiable is not None
+                else pl.lit(False)
+            ).alias("identifiable"),
         )
         .sort("_level", "gbif_key")
         .select(TAXON_COLUMNS)
@@ -138,8 +193,47 @@ def select_names(names: pl.DataFrame, taxa: pl.DataFrame) -> pl.DataFrame:
     return _blank_to_null(frame)
 
 
-def select_datasets(names: pl.DataFrame, datasets: pl.DataFrame) -> pl.DataFrame:
-    """Return the credited datasets (``DATASET_COLUMNS``): taxonomy, counts and name sources.
+def select_media(
+    commons: pl.DataFrame,
+    inaturalist: pl.DataFrame,
+    taxa: pl.DataFrame,
+    per_species: int = DEFAULT_MEDIA_PER_SPECIES,
+) -> pl.DataFrame:
+    """Return the reference photos of the bundle species (``MEDIA_COLUMNS``).
+
+    Per species: the Commons photo first, then the iNaturalist photos in their own order;
+    ``position`` counts from 0.
+    """
+    columns = [c for c in MEDIA_COLUMNS if c not in ("position", "source")]
+    frames = [
+        frame.select(columns).with_columns(
+            pl.lit(source).alias("source"),
+            pl.lit(priority, dtype=pl.Int8).alias("_priority"),
+            pl.int_range(pl.len()).over("gbif_key").alias("_order"),
+        )
+        for priority, (source, frame) in enumerate(
+            ((COMMONS_SOURCE, commons), (INATURALIST_SOURCE, inaturalist))
+        )
+    ]
+    species = taxa.filter(pl.col("rank") == "species").select("gbif_key")
+    frame = (
+        pl.concat(frames, how="vertical_relaxed")
+        .join(species, on="gbif_key", how="semi")
+        .unique(["gbif_key", "url"], keep="first", maintain_order=True)
+        .sort("gbif_key", "_priority", "_order")
+        .with_columns(pl.int_range(pl.len()).over("gbif_key").cast(pl.Int32).alias("position"))
+        .filter(pl.col("position") < per_species)
+        .with_columns(pl.col("width", "height").cast(pl.Int32))
+        .select(MEDIA_COLUMNS)
+    )
+    return _blank_to_null(frame)
+
+
+def select_datasets(
+    names: pl.DataFrame, datasets: pl.DataFrame, media: pl.DataFrame | None = None
+) -> pl.DataFrame:
+    """Return the credited datasets (``DATASET_COLUMNS``): taxonomy, counts, name and media
+    sources.
 
     ``source`` is the value used in ``taxon_name.source``. A GBIF name source is matched on its
     dataset title; when several datasets share a title, the one with the license of the names
@@ -201,7 +295,12 @@ def select_datasets(names: pl.DataFrame, datasets: pl.DataFrame) -> pl.DataFrame
     )
     if WIKIDATA_SOURCE not in used["source"].to_list():
         fixed = fixed.filter(pl.col("source") != WIKIDATA_SOURCE)
-    return _blank_to_null(pl.concat([fixed, gbif_sources.select(DATASET_COLUMNS)]))
+    media_sources = set() if media is None else set(media["source"].unique().to_list())
+    media_rows = pl.DataFrame(
+        [row for row in MEDIA_DATASETS if row["source"] in media_sources],
+        schema={column: pl.String for column in DATASET_COLUMNS},
+    )
+    return _blank_to_null(pl.concat([fixed, gbif_sources.select(DATASET_COLUMNS), media_rows]))
 
 
 def write_csv_gz(frame: pl.DataFrame, path: Path) -> None:
@@ -215,18 +314,79 @@ def _manifest_source(data: Path, step: str) -> dict[str, Any]:
     return manifest["source"]
 
 
-def run(data: Path, version: str | None = None, min_photos: int = DEFAULT_MIN_PHOTOS) -> Path:
-    """Run the step and return the bundle directory."""
+def _manifest_params(data: Path, step: str) -> dict[str, Any]:
+    manifest = json.loads((data / step / "manifest.json").read_text(encoding="utf-8"))
+    return {"params": manifest.get("params", {})}
+
+
+def _species_by_media_count(taxa: pl.DataFrame, media: pl.DataFrame) -> dict[str, int]:
+    """Number of species with 0, 1, ... photos, split identifiable / other."""
+    per = (
+        taxa.filter(pl.col("rank") == "species")
+        .select("gbif_key", "identifiable")
+        .join(media.group_by("gbif_key").len(), on="gbif_key", how="left")
+        .with_columns(pl.col("len").fill_null(0))
+    )
+    return {
+        f"{'identifiable' if identifiable else 'other'}/{photos}": n
+        for identifiable, photos, n in per.group_by("identifiable", "len")
+        .len(name="n")
+        .sort("identifiable", "len", descending=[True, False])
+        .rows()
+    }
+
+
+def _read_media(data: Path, step: str) -> pl.DataFrame | None:
+    path = data / step / "media.parquet"
+    if not path.exists():
+        log.warning("No %s: the bundle has no photos from that source", path)
+        return None
+    return pl.read_parquet(path)
+
+
+def run(
+    data: Path,
+    version: str | None = None,
+    min_photos: int = DEFAULT_MIN_PHOTOS,
+    media_per_species: int = DEFAULT_MEDIA_PER_SPECIES,
+) -> Path:
+    """Run the step and return the bundle directory.
+
+    Needs the import steps gbif, wikidata, names, occurrences and reference; commons and
+    inat-photos are optional (a source that was not imported gives no photo).
+    """
     version = version or datetime.now(UTC).strftime("%Y-%m-%d")
     taxon = pl.read_parquet(data / "gbif" / "taxon.parquet")
     counts = pl.read_parquet(data / "occurrences" / "species_count.parquet")
     qids = pl.read_parquet(data / "wikidata" / "taxon_qid.parquet")
     names = pl.read_parquet(data / "names" / "taxon_name.parquet")
     datasets = pl.read_parquet(data / "gbif" / "dataset.parquet")
+    reference = pl.read_parquet(data / "reference" / "species.parquet", columns=["gbif_key"])
+    empty_media = pl.DataFrame(
+        schema={
+            "gbif_key": pl.Int64,
+            "url": pl.String,
+            "source_url": pl.String,
+            "author": pl.String,
+            "license": pl.String,
+            "width": pl.Int32,
+            "height": pl.Int32,
+        }
+    )
+    media_steps = {
+        "commons": _read_media(data, "commons"),
+        "inat-photos": _read_media(data, "inat-photos"),
+    }
 
-    taxa = select_taxa(taxon, counts, qids, min_photos)
+    taxa = select_taxa(taxon, counts, qids, min_photos, reference["gbif_key"])
     bundle_names = select_names(names, taxa)
-    bundle_datasets = select_datasets(bundle_names, datasets)
+    bundle_media = select_media(
+        media_steps["commons"] if media_steps["commons"] is not None else empty_media,
+        media_steps["inat-photos"] if media_steps["inat-photos"] is not None else empty_media,
+        taxa,
+        media_per_species,
+    )
+    bundle_datasets = select_datasets(bundle_names, datasets, bundle_media)
 
     out = data / "bundle" / version
     out.mkdir(parents=True, exist_ok=True)
@@ -234,6 +394,7 @@ def run(data: Path, version: str | None = None, min_photos: int = DEFAULT_MIN_PH
     for name, frame in (
         ("taxon.csv.gz", taxa),
         ("taxon_name.csv.gz", bundle_names),
+        ("taxon_media.csv.gz", bundle_media),
         ("dataset.csv.gz", bundle_datasets),
     ):
         path = out / name
@@ -250,8 +411,14 @@ def run(data: Path, version: str | None = None, min_photos: int = DEFAULT_MIN_PH
             "gbif": _manifest_source(data, "gbif"),
             "wikidata": _manifest_source(data, "wikidata"),
             "occurrences": _manifest_source(data, "occurrences"),
+            "reference": _manifest_params(data, "reference"),
+            **{
+                step: _manifest_source(data, step)
+                for step, frame in media_steps.items()
+                if frame is not None
+            },
         },
-        "params": {"min_photos": min_photos},
+        "params": {"min_photos": min_photos, "media_per_species": media_per_species},
         "files": files,
         "counts": {
             "taxa_by_rank": dict(taxa.group_by("rank").len().sort("rank").iter_rows()),
@@ -263,11 +430,22 @@ def run(data: Path, version: str | None = None, min_photos: int = DEFAULT_MIN_PH
                 .iter_rows()
             ),
             "names_by_lang": dict(bundle_names.group_by("lang").len().sort("lang").iter_rows()),
+            "identifiable_species": taxa["identifiable"].sum(),
+            "media_by_source": dict(
+                bundle_media.group_by("source").len().sort("source").iter_rows()
+            ),
+            "species_by_media_count": _species_by_media_count(taxa, bundle_media),
             "datasets": bundle_datasets.height,
         },
     }
     (out / "manifest.json").write_text(
         json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
-    log.info("Reference bundle %s: %d taxa, %d names", out, taxa.height, bundle_names.height)
+    log.info(
+        "Reference bundle %s: %d taxa, %d names, %d photos",
+        out,
+        taxa.height,
+        bundle_names.height,
+        bundle_media.height,
+    )
     return out
