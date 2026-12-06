@@ -162,7 +162,7 @@ class CommonsClient:
         http: httpx.Client | None = None,
         endpoint: str = API,
         sleep: Callable[[float], None] = time.sleep,
-        pause: float = 0.5,
+        pause: float = 1.0,
     ) -> None:
         self.http = http or httpx.Client(timeout=httpx.Timeout(60.0, connect=30.0))
         self.endpoint = endpoint
