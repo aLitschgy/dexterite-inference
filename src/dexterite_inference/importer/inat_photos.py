@@ -62,7 +62,9 @@ def candidate_observations(
     path: Path, taxa: pl.Series, per_taxon: int, seed: int, chunk_bytes: int | None = None
 ) -> pl.DataFrame:
     columns = ["observation_uuid", "observer_id", "taxon_id", "quality_grade"]
-    kept = taxa.implode()
+    # Semi joins, not is_in on a list: is_in leaks memory on every chunk (about 20 MB with
+    # millions of values), enough to exhaust the machine over a whole export.
+    kept = pl.DataFrame({"taxon_id": taxa.cast(pl.Int64)})
     pending: list[pl.DataFrame] = []
     rows = 0
     state = None
@@ -74,7 +76,7 @@ def candidate_observations(
                 pl.col("taxon_id").cast(pl.Int64, strict=False),
                 pl.col("observer_id").cast(pl.Int64, strict=False),
             )
-            .filter(pl.col("taxon_id").is_in(kept))
+            .join(kept, on="taxon_id", how="semi")
             .select(
                 "observation_uuid",
                 "observer_id",
@@ -116,16 +118,13 @@ def first_photos(
         "height",
         "position",
     ]
-    kept = observations["observation_uuid"].implode()
+    kept = observations.select("observation_uuid").unique()
     frames = []
     chunks = read_tsv_chunks(path, columns, **({"chunk_bytes": chunk_bytes} if chunk_bytes else {}))
     for i, chunk in enumerate(chunks):
         frames.append(
-            chunk.filter(
-                (pl.col("position") == "0")
-                & pl.col("license").is_in(ALLOWED_CODES)
-                & pl.col("observation_uuid").is_in(kept)
-            )
+            chunk.filter((pl.col("position") == "0") & pl.col("license").is_in(ALLOWED_CODES))
+            .join(kept, on="observation_uuid", how="semi")
             .with_columns(
                 pl.col("photo_id").cast(pl.Int64),
                 pl.col("width").cast(pl.Int32, strict=False),
