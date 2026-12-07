@@ -88,6 +88,14 @@ photos (research-grade observations, first photo of the observation, one photo p
 The images stay on their source servers; NC and ND licenses are never included. The server
 credits each photo where it is shown, as `© author, license` with a link to `source_url`.
 
+Coverage of bundle `2026-12-07` (Commons snapshot 2026-12-06, iNaturalist open data
+2026-11-27): 474,236 photos (85,421 Commons, 388,815 iNaturalist), 14 MB compressed.
+
+| Species | No photo | 1–2 photos | 3–5 photos |
+| --- | --- | --- | --- |
+| Identifiable (87,849) | 4,300 (5%) | 13,823 (16%) | 69,726 (79%) |
+| Other (168,127) | 90,250 (54%) | 66,161 (39%) | 11,716 (7%) |
+
 ## `dataset.csv.gz`
 
 | Column | Type | Meaning |
