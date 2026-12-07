@@ -136,7 +136,7 @@ def filter_observations(
         "quality_grade",
         "observed_on",
     ]
-    keep = taxa["taxon_id"]
+    keep = taxa.select(pl.col("taxon_id").cast(pl.Int64)).unique()
     frames = []
     for i, chunk in enumerate(read_tsv_chunks(path, columns)):
         frames.append(
@@ -151,7 +151,9 @@ def filter_observations(
                 pl.col("latitude").cast(pl.Float64, strict=False),
                 pl.col("longitude").cast(pl.Float64, strict=False),
             )
-            .filter(pl.col("taxon_id").is_in(keep.implode()) & pl.col("latitude").is_not_null())
+            .filter(pl.col("latitude").is_not_null())
+            # A semi join: is_in on a list leaks memory on every chunk.
+            .join(keep, on="taxon_id", how="semi")
             .drop("quality_grade")
         )
         if progress:
@@ -180,15 +182,12 @@ def filter_photos(path: Path, observations: pl.DataFrame) -> pl.DataFrame:
         "height",
         "position",
     ]
-    keep = observations["observation_uuid"]
+    keep = observations.select("observation_uuid").unique()
     frames = []
     for i, chunk in enumerate(read_tsv_chunks(path, columns)):
         frames.append(
-            chunk.filter(
-                (pl.col("position") == "0")
-                & pl.col("license").is_in(ALLOWED_LICENSES)
-                & pl.col("observation_uuid").is_in(keep.implode())
-            )
+            chunk.filter((pl.col("position") == "0") & pl.col("license").is_in(ALLOWED_LICENSES))
+            .join(keep, on="observation_uuid", how="semi")
             .drop("position", "observer_id")
             .with_columns(
                 pl.col("photo_id").cast(pl.Int64),
