@@ -108,13 +108,13 @@ def app_from_env() -> FastAPI:
     """Application loading its files from the environment (used by ``dexterite serve``)."""
     from dexterite_inference.paths import data_dir, models_dir
     from dexterite_inference.service.identifier import env_threads, load_identifier
+    from dexterite_inference.service.reference_set import find_bundle
     from dexterite_inference.settings import languages
 
     return create_app(
         lambda: load_identifier(
-            data_dir(),
+            find_bundle(data_dir()),
             models_dir(),
-            prompt_style=os.environ.get("DEXTERITE_PROMPT_STYLE", "taxonomic_common"),
             temperature=float(os.environ.get("DEXTERITE_TEMPERATURE", DEFAULT_TEMPERATURE)),
             languages=languages(),
             threads=env_threads(),

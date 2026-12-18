@@ -205,6 +205,9 @@ def run_export(models: Path, parity_images: np.ndarray) -> Path:
     return out
 
 
+EMBED_INPUTS = ("reference/species.parquet", "names/taxon_name.parquet")
+
+
 def run_embed(data: Path, models: Path, style: str = DEFAULT_PROMPT_STYLE) -> Path:
     """Compute the text embeddings of the reference species for one prompt style."""
     reference = pl.read_parquet(data / "reference" / "species.parquet")
@@ -214,26 +217,51 @@ def run_embed(data: Path, models: Path, style: str = DEFAULT_PROMPT_STYLE) -> Pa
     model = load_model(fetch_weights(models))
     started = time.monotonic()
     embeddings = encode_texts(model, prompts["prompt"].to_list())
-    elapsed = time.monotonic() - started
+    return save_embeddings(
+        data,
+        style,
+        prompts,
+        embeddings,
+        # Scale applied to cosine similarities before the softmax, learned with the model.
+        logit_scale=float(model.logit_scale.exp().item()),
+        seconds=time.monotonic() - started,
+    )
 
+
+def save_embeddings(
+    data: Path,
+    style: str,
+    prompts: pl.DataFrame,
+    embeddings: np.ndarray,
+    logit_scale: float,
+    seconds: float,
+    revision: str = bioclip.REVISION,
+) -> Path:
+    """Write ``<data>/embeddings/<style>/`` and its manifest.
+
+    The manifest keeps the SHA-256 of the inputs the prompts were built from, so that the bundle
+    export can refuse embeddings computed from an older reference set or older names.
+    """
     out = data / "embeddings" / style
     out.mkdir(parents=True, exist_ok=True)
-    np.save(out / "text_embeddings.npy", embeddings)
-    prompts.with_row_index("row").write_parquet(out / "species.parquet")
+    np.save(out / "text_embeddings.npy", embeddings.astype(np.float16, copy=False))
+    prompts.select("gbif_key", "prompt").with_row_index("row").write_parquet(
+        out / "species.parquet"
+    )
     write_manifest(
         out,
         "embeddings",
-        inputs=["reference/species.parquet", "names/taxon_name.parquet"],
-        model={"name": bioclip.REPO, "revision": bioclip.REVISION},
+        inputs={name: {"sha256": sha256_file(data / name)} for name in EMBED_INPUTS},
+        model={"name": bioclip.REPO, "revision": revision},
         params={
             "prompt_style": style,
             "dtype": "float16",
+            "dimensions": int(embeddings.shape[1]),
             "normalized": True,
-            # Scale applied to cosine similarities before the softmax, learned with the model.
-            "logit_scale": float(model.logit_scale.exp().item()),
+            "logit_scale": logit_scale,
         },
         files={"text_embeddings.npy": {"sha256": sha256_file(out / "text_embeddings.npy")}},
-        counts={"species": prompts.height, "seconds": round(elapsed, 1)},
+        counts={"species": prompts.height, "seconds": round(seconds, 1)},
     )
     return out
 

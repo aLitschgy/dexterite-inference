@@ -10,6 +10,7 @@ from PIL import Image
 
 from dexterite_inference.service.app import create_app
 from dexterite_inference.service.identifier import Identifier
+from dexterite_inference.service.reference_set import ReferenceSet
 
 # Toy "model": the image embedding is the normalized mean color of the image.
 SPECIES = pl.DataFrame(
@@ -76,3 +77,25 @@ def test_rejects_non_images_and_reports_health() -> None:
         health = client.get("/healthz")
     assert bad.status_code == 415
     assert health.json()["species"] == 6
+
+
+def test_identifier_from_a_reference_set_reports_the_bundle_version() -> None:
+    reference = ReferenceSet(
+        version="2026-12-07",
+        embeddings=EMBEDDINGS,
+        species=SPECIES,
+        names=NAMES,
+        logit_scale=100.0,
+        prompt_style="taxonomic_common",
+    )
+    with TestClient(
+        create_app(lambda: Identifier.from_reference(mean_color, reference, temperature=0.86))
+    ) as client:
+        health = client.get("/healthz").json()
+        body = client.post(
+            "/v1/identify",
+            files={"image": ("a.jpg", jpeg((255, 0, 0)), "image/jpeg")},
+            params={"lang": "en"},
+        ).json()
+    assert health["reference_version"] == body["reference_version"] == "2026-12-07"
+    assert body["candidates"][0]["name"] == "Red thing"
