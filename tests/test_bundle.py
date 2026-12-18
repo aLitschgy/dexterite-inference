@@ -6,10 +6,14 @@ import gzip
 import json
 from pathlib import Path
 
+import numpy as np
 import polars as pl
 import pytest
 
 from dexterite_inference import bundle
+from dexterite_inference.manifest import sha256_file
+from dexterite_inference.model import bioclip
+from dexterite_inference.model.export import save_embeddings
 
 # key, parent, rank, name, class, order, genus
 TAXA = [
@@ -233,8 +237,27 @@ def _write_inputs(data: Path) -> None:
         )
 
 
+def _write_embeddings(
+    data: Path, keys: tuple[int, ...] = (60,), revision: str = bioclip.REVISION
+) -> np.ndarray:
+    """Fake text embeddings of ``keys``, computed from the inputs currently in ``data``."""
+    vectors = np.random.default_rng(0).normal(size=(len(keys), 4)).astype(np.float16)
+    prompts = pl.DataFrame({"gbif_key": list(keys), "prompt": [f"a photo of {k}." for k in keys]})
+    save_embeddings(
+        data,
+        "taxonomic_common",
+        prompts,
+        vectors,
+        logit_scale=100.0,
+        seconds=0.1,
+        revision=revision,
+    )
+    return vectors
+
+
 def test_run_writes_a_reproducible_bundle(tmp_path: Path) -> None:
     _write_inputs(tmp_path)
+    _write_embeddings(tmp_path)
     out = bundle.run(tmp_path, version="2026-12-03")
     assert out == tmp_path / "bundle" / "2026-12-03"
     manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
@@ -278,9 +301,78 @@ def test_run_writes_a_reproducible_bundle(tmp_path: Path) -> None:
     }
     assert {row["is_preferred"] for row in names} == {"true", "false"}
 
-    first = {name: info["sha256"] for name, info in manifest["files"].items()}
+    def checksums(manifest: dict) -> dict[str, str]:
+        files = {**manifest["files"], **manifest["embeddings"]["files"]}
+        return {name: info["sha256"] for name, info in files.items()}
+
     again = json.loads((bundle.run(tmp_path, version="2026-12-03") / "manifest.json").read_text())
-    assert {name: info["sha256"] for name, info in again["files"].items()} == first
+    assert checksums(again) == checksums(manifest)
+
+
+def test_run_ships_the_embeddings_of_the_identifiable_species(tmp_path: Path) -> None:
+    _write_inputs(tmp_path)
+    vectors = _write_embeddings(tmp_path)
+    out = bundle.run(tmp_path, version="2026-12-07")
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    # The server loads the CSV files listed in "files" only; the embeddings stay apart.
+    assert set(manifest["files"]) == {
+        "taxon.csv.gz",
+        "taxon_name.csv.gz",
+        "taxon_media.csv.gz",
+        "dataset.csv.gz",
+    }
+    embeddings = manifest["embeddings"]
+    assert embeddings["model"] == {"name": bioclip.REPO, "revision": bioclip.REVISION}
+    assert embeddings["prompt_style"] == "taxonomic_common"
+    assert embeddings["dtype"] == "float16"
+    assert embeddings["dimensions"] == 4
+    assert embeddings["normalized"] is True
+    assert embeddings["logit_scale"] == 100.0
+    assert embeddings["species"] == 1
+    for name in (bundle.EMBEDDINGS_FILE, bundle.EMBEDDING_KEYS_FILE):
+        assert embeddings["files"][name]["sha256"] == sha256_file(out / name)
+    np.testing.assert_array_equal(np.load(out / bundle.EMBEDDINGS_FILE), vectors)
+    keys = np.load(out / bundle.EMBEDDING_KEYS_FILE)
+    assert keys.dtype == np.int64
+    assert keys.tolist() == [60]
+
+
+def test_run_rejects_embeddings_computed_from_older_inputs(tmp_path: Path) -> None:
+    _write_inputs(tmp_path)
+    _write_embeddings(tmp_path)
+    # A new English name changes the prompts: the embeddings must be computed again.
+    names = pl.concat([_names(), _names().head(1).with_columns(pl.lit("Pic noir").alias("name"))])
+    names.write_parquet(tmp_path / "names" / "taxon_name.parquet")
+    with pytest.raises(bundle.EmbeddingsError, match="model embed"):
+        bundle.run(tmp_path, version="2026-12-07")
+
+
+def test_run_rejects_embeddings_of_other_species(tmp_path: Path) -> None:
+    _write_inputs(tmp_path)
+    _write_embeddings(tmp_path, keys=(60, 61))
+    with pytest.raises(bundle.EmbeddingsError, match="identifiable"):
+        bundle.run(tmp_path, version="2026-12-07")
+
+
+def test_run_rejects_embeddings_of_another_model_revision(tmp_path: Path) -> None:
+    _write_inputs(tmp_path)
+    _write_embeddings(tmp_path, revision="0000000")
+    with pytest.raises(bundle.EmbeddingsError, match="revision"):
+        bundle.run(tmp_path, version="2026-12-07")
+
+
+def test_run_rejects_missing_embeddings(tmp_path: Path) -> None:
+    _write_inputs(tmp_path)
+    with pytest.raises(bundle.EmbeddingsError, match="model embed"):
+        bundle.run(tmp_path, version="2026-12-07")
+
+
+def test_run_without_embeddings_is_for_the_server_only(tmp_path: Path) -> None:
+    _write_inputs(tmp_path)
+    out = bundle.run(tmp_path, version="2026-12-07", embeddings=False)
+    manifest = json.loads((out / "manifest.json").read_text(encoding="utf-8"))
+    assert "embeddings" not in manifest
+    assert not (out / bundle.EMBEDDINGS_FILE).exists()
 
 
 @pytest.mark.parametrize("value", ["", "x"])

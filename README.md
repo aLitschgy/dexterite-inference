@@ -68,17 +68,21 @@ Outputs in `data/wikidata/`: `taxon_qid.parquet` (one item per GBIF key) and `na
 Display rule, applied by the consumers of `taxon_name`: the name in the UI language, otherwise
 the scientific name (never a name borrowed from another language).
 
-## Reference bundle for dexterite-server
+## Reference bundle
 
 ```sh
-# Taxa, names, reference photos and credited datasets for the server database (needs import
-# steps 1 to 5 and import reference)
+# Taxa, names, reference photos and credited datasets for the server database, and the text
+# embeddings of the identifiable species for the inference service (needs import steps 1 to 5,
+# import reference and model embed, step 7 below)
 uv run dexterite export bundle                  # data/bundle/<today>/
 uv run dexterite export bundle --min-photos 0   # every species, not only photographed ones
+uv run dexterite export bundle --no-embeddings  # server database only, refused by the service
 ```
 
 Format: [docs/reference-bundle.md](docs/reference-bundle.md). The server loads it with its
-`import-reference` command.
+`import-reference` command. The export refuses text embeddings of another model revision, of
+other species or computed from older inputs: run `model embed` again after `import reference`
+or `import names`.
 
 ## Model, service and evaluation
 
@@ -89,7 +93,11 @@ uv run dexterite model quantize          # optional int8 variant
 # 7. Text embeddings of the reference species (GPU: ~4 min, CPU: ~45 min)
 uv run dexterite model embed
 
-# Inference service: POST /v1/identify (multipart field "image", optional ?lang=fr)
+# 8. Reference bundle with the embeddings (see above)
+uv run dexterite export bundle
+
+# Inference service: POST /v1/identify (multipart field "image", optional ?lang=fr), on the
+# latest bundle in data/bundle/ (or $DEXTERITE_BUNDLE_DIR)
 uv run dexterite serve
 
 # Evaluation on iNaturalist open data (AWS bucket), see docs/phase0-evaluation.md
@@ -97,8 +105,8 @@ uv run dexterite eval build --snapshot 20261127
 uv run dexterite eval run
 ```
 
-Service settings: `DEXTERITE_PROMPT_STYLE` (default `taxonomic_common`),
-`DEXTERITE_TEMPERATURE` (default 0.86), `DEXTERITE_THREADS`, `DEXTERITE_MAX_UPLOAD_MB`
+Service settings: `DEXTERITE_BUNDLE_DIR` (default: the most recently exported bundle in
+`data/bundle/`), `DEXTERITE_TEMPERATURE` (default 0.86), `DEXTERITE_THREADS`, `DEXTERITE_MAX_UPLOAD_MB`
 (default 20), `DEXTERITE_LANGUAGES`. Results of the phase 0 evaluation:
 [docs/phase0-evaluation.md](docs/phase0-evaluation.md).
 

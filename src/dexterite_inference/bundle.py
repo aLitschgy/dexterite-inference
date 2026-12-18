@@ -16,6 +16,12 @@ Commons photo first (see :mod:`dexterite_inference.importer.commons`), then iNat
 data photos (:mod:`dexterite_inference.importer.inat_photos`). Only URLs and attribution are
 exported, never the images.
 
+Text embeddings: the BioCLIP 2 embeddings of the identifiable species, computed by ``dexterite
+model embed``, are copied next to the CSV files and described in the ``embeddings`` section of
+the manifest. They are read by the inference service only; the server loads the files listed in
+``files``. The export refuses embeddings of another model revision, of other species or computed
+from older inputs, so that the species in the database and those the service proposes match.
+
 Output: ``<data>/bundle/<version>/``.
 """
 
@@ -24,21 +30,30 @@ from __future__ import annotations
 import gzip
 import json
 import logging
+import shutil
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import polars as pl
 
 from dexterite_inference import __version__
 from dexterite_inference.importer.gbif import BACKBONE_DOI, BACKBONE_LICENSE, BACKBONE_URL, RANKS
 from dexterite_inference.importer.reference import HYBRID, TAXONOMY, group_expr
 from dexterite_inference.manifest import sha256_file
+from dexterite_inference.model import bioclip
+from dexterite_inference.model.export import DEFAULT_PROMPT_STYLE, EMBED_INPUTS
+from dexterite_inference.service.reference_set import (
+    EMBEDDING_KEYS_FILE,
+    EMBEDDINGS_FILE,
+    FORMAT,
+    FORMAT_VERSION,
+)
 
 log = logging.getLogger(__name__)
 
-FORMAT = "dexterite-reference"
-FORMAT_VERSION = 2
 DEFAULT_MIN_PHOTOS = 1
 DEFAULT_MEDIA_PER_SPECIES = 5
 
@@ -344,16 +359,101 @@ def _read_media(data: Path, step: str) -> pl.DataFrame | None:
     return pl.read_parquet(path)
 
 
+class EmbeddingsError(ValueError):
+    """The text embeddings do not match the bundle."""
+
+
+@dataclass(frozen=True)
+class _Embeddings:
+    source: Path
+    keys: np.ndarray
+    section: dict[str, Any]
+
+
+def check_embeddings(data: Path, style: str, identifiable: pl.Series) -> _Embeddings:
+    """Check the embeddings of ``style`` against the model, the inputs and the identifiable species.
+
+    Raises :class:`EmbeddingsError`, which tells to run ``dexterite model embed`` again.
+    """
+    source = data / "embeddings" / style
+    rerun = f"run `dexterite model embed --style {style}`"
+    path = source / "manifest.json"
+    if not path.exists():
+        raise EmbeddingsError(f"No text embeddings in {source}: {rerun} first")
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+
+    revision = manifest["model"]["revision"]
+    if revision != bioclip.REVISION:
+        raise EmbeddingsError(
+            f"Text embeddings of model revision {revision}, expected {bioclip.REVISION}: {rerun}"
+        )
+    inputs = manifest.get("inputs")
+    if not isinstance(inputs, dict) or any(
+        (inputs.get(name) or {}).get("sha256") != sha256_file(data / name) for name in EMBED_INPUTS
+    ):
+        raise EmbeddingsError(
+            f"Text embeddings computed from older inputs ({', '.join(EMBED_INPUTS)}): {rerun}"
+        )
+    vectors_path = source / "text_embeddings.npy"
+    if sha256_file(vectors_path) != manifest["files"]["text_embeddings.npy"]["sha256"]:
+        raise EmbeddingsError(f"{vectors_path} does not match its manifest: {rerun}")
+
+    keys = pl.read_parquet(source / "species.parquet").sort("row")["gbif_key"]
+    vectors = np.load(vectors_path, mmap_mode="r")
+    if vectors.ndim != 2 or vectors.shape[0] != keys.len():
+        raise EmbeddingsError(
+            f"{vectors_path} has shape {vectors.shape} for {keys.len()} species: {rerun}"
+        )
+    expected = set(identifiable.to_list())
+    if keys.n_unique() != keys.len() or set(keys.to_list()) != expected:
+        missing, extra = len(expected - set(keys.to_list())), len(set(keys.to_list()) - expected)
+        raise EmbeddingsError(
+            f"Text embeddings do not cover exactly the identifiable species ({missing} missing, "
+            f"{extra} not identifiable, {keys.len() - keys.n_unique()} duplicated): {rerun}"
+        )
+    params = manifest["params"]
+    return _Embeddings(
+        source=source,
+        keys=keys.to_numpy().astype(np.int64),
+        section={
+            "model": {"name": manifest["model"]["name"], "revision": revision},
+            "prompt_style": style,
+            "dtype": str(vectors.dtype),
+            "dimensions": int(vectors.shape[1]),
+            "normalized": bool(params["normalized"]),
+            "logit_scale": float(params["logit_scale"]),
+            "species": int(keys.len()),
+        },
+    )
+
+
+def write_embeddings(embeddings: _Embeddings, out: Path) -> dict[str, Any]:
+    """Copy the checked embeddings into the bundle; return the manifest section."""
+    shutil.copyfile(embeddings.source / "text_embeddings.npy", out / EMBEDDINGS_FILE)
+    np.save(out / EMBEDDING_KEYS_FILE, embeddings.keys)
+    return {
+        **embeddings.section,
+        "files": {
+            name: {"sha256": sha256_file(out / name)}
+            for name in (EMBEDDINGS_FILE, EMBEDDING_KEYS_FILE)
+        },
+    }
+
+
 def run(
     data: Path,
     version: str | None = None,
     min_photos: int = DEFAULT_MIN_PHOTOS,
     media_per_species: int = DEFAULT_MEDIA_PER_SPECIES,
+    prompt_style: str = DEFAULT_PROMPT_STYLE,
+    embeddings: bool = True,
 ) -> Path:
     """Run the step and return the bundle directory.
 
-    Needs the import steps gbif, wikidata, names, occurrences and reference; commons and
-    inat-photos are optional (a source that was not imported gives no photo).
+    Needs the import steps gbif, wikidata, names, occurrences and reference, and the text
+    embeddings of ``prompt_style`` unless ``embeddings`` is false (a bundle for the server
+    database only, which the inference service refuses); commons and inat-photos are optional
+    (a source that was not imported gives no photo).
     """
     version = version or datetime.now(UTC).strftime("%Y-%m-%d")
     taxon = pl.read_parquet(data / "gbif" / "taxon.parquet")
@@ -379,6 +479,9 @@ def run(
     }
 
     taxa = select_taxa(taxon, counts, qids, min_photos, reference["gbif_key"])
+    # Checked against the column the service reads, before any file is written.
+    identifiable = taxa.filter(pl.col("identifiable"))["gbif_key"]
+    checked = check_embeddings(data, prompt_style, identifiable) if embeddings else None
     bundle_names = select_names(names, taxa)
     bundle_media = select_media(
         media_steps["commons"] if media_steps["commons"] is not None else empty_media,
@@ -400,6 +503,11 @@ def run(
         path = out / name
         write_csv_gz(frame, path)
         files[name] = {"sha256": sha256_file(path), "rows": frame.height, "columns": frame.columns}
+    if checked is not None:
+        embeddings_section = write_embeddings(checked, out)
+    else:
+        for name in (EMBEDDINGS_FILE, EMBEDDING_KEYS_FILE):
+            (out / name).unlink(missing_ok=True)
 
     manifest = {
         "format": FORMAT,
@@ -420,6 +528,7 @@ def run(
         },
         "params": {"min_photos": min_photos, "media_per_species": media_per_species},
         "files": files,
+        **({"embeddings": embeddings_section} if checked is not None else {}),
         "counts": {
             "taxa_by_rank": dict(taxa.group_by("rank").len().sort("rank").iter_rows()),
             "species_by_group": dict(

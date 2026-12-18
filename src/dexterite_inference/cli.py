@@ -170,12 +170,27 @@ def export_bundle(
         ),
     ] = 1,
     media_per_species: Annotated[int, typer.Option(help="Reference photos per species.")] = 5,
+    style: Annotated[
+        str, typer.Option(help="Prompt style of the text embeddings shipped in the bundle.")
+    ] = "taxonomic_common",
+    embeddings: Annotated[
+        bool,
+        typer.Option(
+            help="Ship the text embeddings (needs model embed first). Without them, the bundle "
+            "is for the server database only: the inference service refuses it."
+        ),
+    ] = True,
 ) -> None:
-    """Reference bundle for the server database: taxa, names, photos and credited datasets."""
+    """Reference bundle: taxa, names, photos, credited datasets and text embeddings."""
     from dexterite_inference import bundle
 
     out = bundle.run(
-        data_dir(), version=version, min_photos=min_photos, media_per_species=media_per_species
+        data_dir(),
+        version=version,
+        min_photos=min_photos,
+        media_per_species=media_per_species,
+        prompt_style=style,
+        embeddings=embeddings,
     )
     typer.echo(str(out))
     _print_counts(out)
@@ -227,7 +242,10 @@ def serve(
     host: Annotated[str, typer.Option(help="Bind address.")] = "127.0.0.1",
     port: Annotated[int, typer.Option(help="Port.")] = 8000,
 ) -> None:
-    """Run the inference service (POST /v1/identify)."""
+    """Run the inference service (POST /v1/identify).
+
+    It loads the latest bundle in the data directory, or the one in $DEXTERITE_BUNDLE_DIR.
+    """
     import uvicorn
 
     uvicorn.run("dexterite_inference.service.app:app_from_env", factory=True, host=host, port=port)

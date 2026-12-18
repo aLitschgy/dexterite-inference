@@ -2,8 +2,9 @@
 
 The reference bundle carries the taxa, names and credited datasets from the import pipeline to
 the database of `dexterite-server`, which owns the schema and loads it
-(`import-reference <bundle directory>`). Built by `uv run dexterite export bundle`, written to
-`data/bundle/<version>/`.
+(`import-reference <bundle directory>`), and the text embeddings of the identifiable species to
+the inference service, which proposes only those species. Built by
+`uv run dexterite export bundle`, written to `data/bundle/<version>/`.
 
 A change that a loader of the current version cannot read (a removed or renamed column, a new
 meaning) increments `format_version`; adding a column at the end does not.
@@ -17,6 +18,10 @@ meaning) increments `format_version`; adding a column at the end does not.
 | `taxon_name.csv.gz` | Common names of these taxa |
 | `taxon_media.csv.gz` | Reference photos of the species: URL and attribution, never the image |
 | `dataset.csv.gz` | Datasets to credit: taxonomy, counts, name and photo sources |
+| `text_embeddings.npy` | BioCLIP 2 text embeddings of the identifiable species, for the inference service |
+| `text_embeddings_keys.npy` | `gbif_key` of each row of `text_embeddings.npy` |
+
+The server loads the files listed in `files` of the manifest and ignores the embeddings.
 
 CSV conventions: UTF-8, header row, comma separator, RFC 4180 quoting, `\n` line ends. An empty
 unquoted field is null; no column holds empty strings. Booleans are `true` / `false`. Gzip files
@@ -34,7 +39,29 @@ have no timestamp, so the same inputs give the same checksums.
 | `params.min_photos` | Species threshold (see below) |
 | `params.media_per_species` | Maximum photos per species (default 5) |
 | `files.<name>` | `sha256`, `rows`, `columns` of each CSV file |
+| `embeddings` | Text embeddings, see below; absent from a bundle exported with `--no-embeddings` (server database only) |
 | `counts` | Summary counts (taxa by rank, species by display group, names by language, identifiable species, photos by source, species by number of photos) |
+
+## Text embeddings
+
+`text_embeddings.npy` is a NumPy array of `species` rows and `dimensions` columns (768 for
+BioCLIP 2), L2-normalized, in `float16`; row `i` is the species whose `gbif_key` is element `i`
+of `text_embeddings_keys.npy` (`int64`). The rows cover exactly the species marked
+`identifiable` in `taxon.csv.gz`, each once. The service scores a photo by a softmax over every
+row of `logit_scale * cosine / temperature` (see `docs/phase0-evaluation.md`).
+
+| Field of `embeddings` | Meaning |
+| --- | --- |
+| `model.name`, `model.revision` | Model the embeddings were computed with: the service refuses another revision than its own |
+| `prompt_style` | Text prompt of each species (`taxonomic_common`: ranks, scientific name and English common name) |
+| `dtype`, `dimensions`, `normalized` | `float16`, `768`, `true` |
+| `logit_scale` | Scale learned with the model, applied to cosine similarities before the softmax |
+| `species` | Number of rows |
+| `files.<name>` | `sha256` of the two files |
+
+The export refuses embeddings computed from other inputs than the bundle (reference set and
+names, checked by SHA-256); the service refuses a bundle whose files, model revision, shape or
+species do not match.
 
 ## `taxon.csv.gz`
 

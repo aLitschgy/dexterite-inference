@@ -8,7 +8,6 @@ Scores are a softmax over the whole reference set of ``logit_scale * cosine / te
 
 from __future__ import annotations
 
-import json
 import os
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -21,6 +20,7 @@ from PIL import Image
 from dexterite_inference.devices import onnx_providers
 from dexterite_inference.model import bioclip
 from dexterite_inference.model.preprocess import preprocess
+from dexterite_inference.service.reference_set import ReferenceSet, load_reference_set
 
 Encoder = Callable[[np.ndarray], np.ndarray]
 
@@ -57,6 +57,20 @@ class Identifier:
         if names is not None:
             for key, lang, name in names.select("gbif_key", "lang", "name").iter_rows():
                 self._names.setdefault(key, {})[lang] = name
+
+    @classmethod
+    def from_reference(
+        cls, encode: Encoder, reference: ReferenceSet, temperature: float = 1.0
+    ) -> Identifier:
+        return cls(
+            encode,
+            reference.embeddings,
+            reference.species,
+            logit_scale=reference.logit_scale,
+            temperature=temperature,
+            names=reference.names,
+            reference_version=reference.version,
+        )
 
     @property
     def species_count(self) -> int:
@@ -101,34 +115,18 @@ def onnx_encoder(path: Path, threads: int | None = None) -> Encoder:
 
 
 def load_identifier(
-    data: Path,
+    bundle: Path,
     models: Path,
-    prompt_style: str,
     temperature: float,
     languages: Sequence[str],
     threads: int | None = None,
 ) -> Identifier:
-    """Load the ONNX image encoder, the text embeddings and the preferred names."""
-    embeddings_dir = data / "embeddings" / prompt_style
-    manifest = json.loads((embeddings_dir / "manifest.json").read_text(encoding="utf-8"))
-    species = pl.read_parquet(embeddings_dir / "species.parquet").sort("row")
-    reference = pl.read_parquet(
-        data / "reference" / "species.parquet", columns=["gbif_key", "scientific_name"]
-    )
-    species = species.join(reference, on="gbif_key", how="left", maintain_order="left")
-    names = (
-        pl.read_parquet(data / "names" / "taxon_name.parquet")
-        .filter(pl.col("is_preferred") & pl.col("lang").is_in(list(languages)))
-        .join(species.select("gbif_key"), on="gbif_key", how="semi")
-    )
-    return Identifier(
-        encode=onnx_encoder(models / bioclip.NAME / bioclip.IMAGE_ENCODER_ONNX, threads),
-        embeddings=np.load(embeddings_dir / "text_embeddings.npy"),
-        species=species,
-        logit_scale=float(manifest["params"]["logit_scale"]),
-        temperature=temperature,
-        names=names,
-        reference_version=manifest["files"]["text_embeddings.npy"]["sha256"][:12],
+    """Load the ONNX image encoder and the reference set of ``bundle``."""
+    reference = load_reference_set(bundle, languages)
+    return Identifier.from_reference(
+        onnx_encoder(models / bioclip.NAME / bioclip.IMAGE_ENCODER_ONNX, threads),
+        reference,
+        temperature,
     )
 
 
